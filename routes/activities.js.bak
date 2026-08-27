@@ -1,0 +1,172 @@
+// ╔══════════════════════════════════════════════════════════╗
+// ║  KidsStar — Activities Routes                            ║
+// ╚══════════════════════════════════════════════════════════╝
+'use strict';
+const express = require('express');
+const { v4: uuid } = require('uuid');
+const db = require('../db');
+const { protect } = require('../middleware/auth');
+const { requirePlan } = require('../middleware/planCheck');
+
+const router = express.Router();
+router.use(protect);
+
+// GET /activities
+router.get('/', async (req, res) => {
+  const activities = await db.all(`
+    SELECT * FROM activities
+    WHERE is_default=1 OR family_id=?
+    ORDER BY is_default DESC, name ASC
+  `, req.user.family_id);
+  res.json({ activities });
+});
+
+// POST /activities — Silver+ custom activity
+router.post('/', requirePlan('silver'), async (req, res) => {
+  const { name, category, type, icon = '⭐', points } = req.body;
+  if (!name || !category || !type || points === undefined)
+    return res.status(400).json({ error: 'name, category, type, points required' });
+  if (!['good_behavior','negative','sports','health','screen_time','family'].includes(category))
+    return res.status(400).json({ error: 'Invalid category' });
+  if (!['earn','lose'].includes(type))
+    return res.status(400).json({ error: 'type must be earn or lose' });
+
+  const id = uuid();
+  await db.run('INSERT INTO activities (id, family_id, name, category, type, icon, points, is_default) VALUES (?,?,?,?,?,?,?,0)', id, req.user.family_id, name, category, type, icon, Math.abs(Number(points)));
+  res.status(201).json({ message: 'Custom activity created', activity: await db.get('SELECT * FROM activities WHERE id=?', id) });
+});
+
+// DELETE /activities/:id — custom only
+router.delete('/:id', async (req, res) => {
+  const act = await db.get('SELECT * FROM activities WHERE id=? AND family_id=? AND is_default=0', req.params.id, req.user.family_id);
+  if (!act) return res.status(404).json({ error: 'Custom activity not found' });
+  await db.run('DELETE FROM activities WHERE id=?', req.params.id);
+  res.json({ message: 'Activity deleted' });
+});
+
+// POST /activities/:id/log — log an activity for a kid
+router.post('/:id/log', async (req, res) => {
+  const { kid_id, date, note, logged_by } = req.body;
+  if (!kid_id || !date) return res.status(400).json({ error: 'kid_id and date required' });
+  const activity = await db.get('SELECT * FROM activities WHERE id=?', req.params.id);
+  if (!activity) return res.status(404).json({ error: 'Activity not found' });
+
+  // Calculate signed points
+  const pts = (activity.type === 'lose' || activity.type === 'negative') ? -Math.abs(activity.points) : Math.abs(activity.points);
+  const slot = logged_by || req.user.slot || 'p1';
+  const logId = uuid();
+
+  // Insert activity log
+  await db.run(
+    'INSERT INTO activity_logs (id,kid_id,family_id,activity_id,activity_name,category,type,points,date,note,logged_by,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
+    logId, kid_id, req.user.family_id, req.params.id, activity.name, activity.category, activity.type, pts, date, note||'', slot, new Date().toISOString()
+  );
+
+  // Update kid_points
+  const p = await db.get('SELECT * FROM kid_points WHERE kid_id=?', kid_id);
+  if (p) {
+    const earnAdd = pts > 0 ? pts : 0;
+    const loseAdd = pts < 0 ? Math.abs(pts) : 0;
+    const p1Add   = slot === 'p1' ? Math.abs(pts) : 0;
+    const p2Add   = slot === 'p2' ? Math.abs(pts) : 0;
+    await db.run(
+      `UPDATE kid_points SET
+        total_points = MAX(0, total_points + ?),
+        today_earned = today_earned + ?,
+        today_lost   = today_lost   + ?,
+        p1_today     = p1_today     + ?,
+        p2_today     = p2_today     + ?
+      WHERE kid_id=?`,
+      pts, earnAdd, loseAdd, p1Add, p2Add, kid_id
+    );
+  } else {
+    // Insert kid_points row if missing
+    await db.run(
+      'INSERT INTO kid_points (kid_id, total_points, today_earned, today_lost, streak, p1_today, p2_today) VALUES (?,GREATEST(0,?),?,?,0,?,?)',
+      kid_id, pts, pts > 0 ? pts : 0, pts < 0 ? Math.abs(pts) : 0, slot==='p1'?Math.abs(pts):0, slot==='p2'?Math.abs(pts):0
+    );
+  }
+
+  // Sync reward goals with updated total_points
+  try {
+    const updated = await db.get('SELECT total_points FROM kid_points WHERE kid_id=?', kid_id);
+    const totalPts = Math.max(0, updated?.total_points || 0);
+    await db.query(
+      "UPDATE reward_goals SET current_points=GREATEST(0,$1) WHERE kid_id=$2 AND status='active'",
+      [totalPts, kid_id]
+    );
+    await db.query(
+      "UPDATE reward_goals SET status='completed', completed_at=NOW() WHERE kid_id=$1 AND status='active' AND current_points >= target_points",
+      [kid_id]
+    );
+    console.log('[Reward sync] kid:', kid_id, 'total_pts:', totalPts);
+  } catch(e) {
+    console.error('[Reward sync error]', e.message);
+  }
+
+  const updated = await db.get('SELECT * FROM kid_points WHERE kid_id=?', kid_id);
+  const log = await db.get('SELECT * FROM activity_logs WHERE id=?', logId);
+  res.status(201).json({ log, points_delta: pts, updated_totals: updated });
+});
+
+// GET /activities/:kidId/daily — get daily logs
+router.get('/:kidId/daily', async (req, res) => {
+  const { date } = req.query;
+  await db.run('CREATE TABLE IF NOT EXISTS activity_logs (id TEXT PRIMARY KEY, kid_id TEXT, family_id TEXT, activity_id TEXT, activity_name TEXT, category TEXT, type TEXT, points INTEGER, date TEXT, note TEXT, logged_by TEXT, created_at TEXT)', []);
+  const logs = await db.all('SELECT al.*, a.name as activity_name, a.icon, a.category as act_category, a.type as act_type FROM activity_logs al LEFT JOIN activities a ON al.activity_id = a.id WHERE al.kid_id=? AND al.date=? ORDER BY al.created_at DESC', req.params.kidId, date || new Date().toISOString().split('T')[0]);
+  res.json({ logs });
+});
+
+// GET /logs/:kidId/daily — daily logs (alternate route used by LogsAPI)
+router.get('/logs/:kidId/daily', async (req, res) => {
+  const { date } = req.query;
+  await db.run('CREATE TABLE IF NOT EXISTS activity_logs (id TEXT PRIMARY KEY, kid_id TEXT, family_id TEXT, activity_id TEXT, activity_name TEXT, category TEXT, type TEXT, points INTEGER, date TEXT, note TEXT, logged_by TEXT, created_at TEXT)', []);
+  const logs = await db.all('SELECT al.*, a.name as activity_name, a.icon, a.category as act_category, a.type as act_type FROM activity_logs al LEFT JOIN activities a ON al.activity_id = a.id WHERE al.kid_id=? AND al.date=? ORDER BY al.created_at DESC', req.params.kidId, date || new Date().toISOString().split('T')[0]);
+  res.json({ logs });
+});
+
+module.exports = router;
+
+// POST /activities/reseed — admin only, reseed default activities
+router.post('/reseed', async (req, res) => {
+  if (req.user.email !== 'thapa.biswo@gmail.com') return res.status(403).json({ error: 'Admin only' });
+  const { v4: uid } = require('uuid');
+  const acts = [
+    { name:'Listened Well',       cat:'good_behavior', type:'earn', pts:10, icon:'GB' },
+    { name:'Good Manners',        cat:'good_behavior', type:'earn', pts:8,  icon:'GM' },
+    { name:'Helped Someone',      cat:'good_behavior', type:'earn', pts:12, icon:'Hp' },
+    { name:'Homework Done',       cat:'good_behavior', type:'earn', pts:20, icon:'HW' },
+    { name:'Read 20 Mins',        cat:'good_behavior', type:'earn', pts:15, icon:'Rd' },
+    { name:'Slept on Time',       cat:'good_behavior', type:'earn', pts:12, icon:'Sl' },
+    { name:'Said Sorry',          cat:'good_behavior', type:'earn', pts:10, icon:'Sr' },
+    { name:'Tidied Room',         cat:'good_behavior', type:'earn', pts:10, icon:'Tr' },
+    { name:'Lost Temper',         cat:'negative',      type:'lose', pts:10, icon:'LT' },
+    { name:"Didn't Listen",       cat:'negative',      type:'lose', pts:8,  icon:'DL' },
+    { name:'Left Mess',           cat:'negative',      type:'lose', pts:5,  icon:'LM' },
+    { name:'Rude Words',          cat:'negative',      type:'lose', pts:15, icon:'RW' },
+    { name:'Argued with Sibling', cat:'negative',      type:'lose', pts:10, icon:'AS' },
+    { name:'Ignored Parent',      cat:'negative',      type:'lose', pts:12, icon:'IP' },
+    { name:'Played Outside',      cat:'sports',        type:'earn', pts:15, icon:'PO' },
+    { name:'Sports Practice',     cat:'sports',        type:'earn', pts:20, icon:'SP' },
+    { name:'Tried Best',          cat:'sports',        type:'earn', pts:12, icon:'TB' },
+    { name:'Team Spirit',         cat:'sports',        type:'earn', pts:10, icon:'TS' },
+    { name:'Ate Vegetables',      cat:'health',        type:'earn', pts:10, icon:'AV' },
+    { name:'Drank Water',         cat:'health',        type:'earn', pts:8,  icon:'DW' },
+    { name:'Brushed Teeth',       cat:'health',        type:'earn', pts:8,  icon:'BT' },
+    { name:'Skipped Meal',        cat:'health',        type:'lose', pts:8,  icon:'SM' },
+    { name:'Screen-Free Hour',    cat:'screen_time',   type:'earn', pts:15, icon:'SF' },
+    { name:'Educational Video',   cat:'screen_time',   type:'earn', pts:10, icon:'EV' },
+    { name:'Extra Screen Time',   cat:'screen_time',   type:'lose', pts:10, icon:'ES' },
+    { name:'Sneaky Phone Use',    cat:'screen_time',   type:'lose', pts:15, icon:'SU' },
+    { name:'Helped at Home',      cat:'family',        type:'earn', pts:12, icon:'HH' },
+    { name:'Family Game Time',    cat:'family',        type:'earn', pts:10, icon:'FG' },
+    { name:'Shared Nicely',       cat:'family',        type:'earn', pts:10, icon:'SN' },
+  ];
+  await db.run('DELETE FROM activities WHERE is_default=1');
+  for (const a of acts) {
+    await db.run('INSERT INTO activities (id,family_id,name,category,type,icon,points,is_default) VALUES (?,NULL,?,?,?,?,?,1)',
+      uid(), a.name, a.cat, a.type, a.icon, a.pts);
+  }
+  const check = await db.all('SELECT category, type, COUNT(*) as c FROM activities WHERE is_default=1 GROUP BY category, type');
+  res.json({ message: 'Reseeded', breakdown: check });
+});

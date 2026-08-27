@@ -1,0 +1,138 @@
+// server/services/recommender.js — AI-1 Smart Activity Recommender
+// Logic: find category gaps in last 7 days, return top 3 suggestions weighted by age
+
+const pool = require('../db'); // adjust path if needed
+
+// Map age bracket from kid DOB
+function getAgeBracket(dob) {
+  const years = (Date.now() - new Date(dob)) / (1000 * 60 * 60 * 24 * 365.25);
+  if (years <= 3) return 'toddler';
+  if (years <= 12) return 'school';
+  return 'teen';
+}
+
+// Priority categories per age bracket (most important → least)
+const AGE_PRIORITY = {
+  toddler: ['Motor', 'Language', 'Social', 'Sleep', 'Nutrition'],
+  school:  ['Academic', 'Behaviour', 'Physical', 'Social', 'Health'],
+  teen:    ['Social', 'Academic', 'Physical', 'Behaviour', 'Health'],
+};
+
+// Map DB category values to display names (adjust to match your activities table)
+const CATEGORY_DISPLAY = {
+  motor: 'Motor', language: 'Language', social: 'Social',
+  sleep: 'Sleep', nutrition: 'Nutrition', academic: 'Academic',
+  behaviour: 'Behaviour', physical: 'Physical', health: 'Health',
+  sports: 'Physical', education: 'Academic', good_behavior: 'Behaviour',
+  family: 'Social', screen_time: 'Health',
+};
+
+async function getRecommendations(kidId) {
+  // 1. Get kid info
+  const kidRes = await pool.query(
+    `SELECT id, name, dob FROM kids WHERE id = $1`,
+    [kidId]
+  );
+  if (!kidRes.rows.length) throw new Error('Kid not found');
+  const kid = kidRes.rows[0];
+  const ageBracket = getAgeBracket(kid.dob);
+  const priorityCategories = AGE_PRIORITY[ageBracket];
+
+  // 2. Count logs per category in last 7 days
+  const logsRes = await pool.query(
+    `SELECT 
+       LOWER(a.category) AS category,
+       COUNT(*) AS log_count
+     FROM activity_logs al
+     JOIN activities a ON al.activity_id = a.id
+     WHERE al.kid_id = $1
+       AND date >= to_char(NOW() - INTERVAL '7 days', 'YYYY-MM-DD')
+     GROUP BY LOWER(a.category)`,
+    [kidId]
+  );
+
+  const logsByCategory = {};
+  logsRes.rows.forEach(r => {
+    logsByCategory[r.category] = parseInt(r.log_count);
+  });
+
+  // 3. Compute gap scores: priority categories with fewest logs score highest
+  const gapScores = priorityCategories.map((cat, index) => {
+    const dbKey = cat.toLowerCase();
+    const count = logsByCategory[dbKey] || 0;
+    // Gap score = (priority weight) × (1 / (count + 1))
+    const priorityWeight = priorityCategories.length - index;
+    return { category: cat, count, score: priorityWeight / (count + 1) };
+  });
+  gapScores.sort((a, b) => b.score - a.score);
+
+  // 4. For each top gap category, find a suitable activity
+  const recommendations = [];
+  for (const gap of gapScores) {
+    if (recommendations.length >= 3) break;
+
+    const actRes = await pool.query(
+      `SELECT id, name, category, points, icon_name
+       FROM activities
+       WHERE LOWER(category) = LOWER($1)
+         AND is_active = true
+       ORDER BY RANDOM()
+       LIMIT 1`,
+      [gap.category]
+    );
+
+    if (actRes.rows.length) {
+      const act = actRes.rows[0];
+      const daysSince = gap.count === 0
+        ? 'never this week'
+        : gap.count === 1 ? 'only once this week' : `only ${gap.count}x this week`;
+
+      recommendations.push({
+        id: act.id,
+        name: act.name,
+        category: act.category,
+        points: act.points,
+        icon_name: act.icon_name || 'star',
+        reason: `${act.category} logged ${daysSince} — keep the habit going!`,
+        gap_score: Math.round(gap.score * 100) / 100,
+        age_bracket: ageBracket,
+      });
+    }
+  }
+
+  // 5. Fallback: if < 3 found, fill with top-points activities not already included
+  if (recommendations.length < 3) {
+    const existingIds = recommendations.map(r => r.id);
+    const fallback = await pool.query(
+      `SELECT id, name, category, points, icon_name
+       FROM activities
+       WHERE is_active = true
+         AND id != ALL($1::uuid[])
+       ORDER BY points DESC
+       LIMIT $2`,
+      [existingIds.length ? existingIds : ['00000000-0000-0000-0000-000000000000'], 3 - recommendations.length]
+    );
+    fallback.rows.forEach(act => {
+      recommendations.push({
+        id: act.id,
+        name: act.name,
+        category: act.category,
+        points: act.points,
+        icon_name: act.icon_name || 'star',
+        reason: 'A great activity to try today!',
+        gap_score: 0,
+        age_bracket: ageBracket,
+      });
+    });
+  }
+
+  return {
+    kid_id: kidId,
+    kid_name: kid.name,
+    age_bracket: ageBracket,
+    recommendations: recommendations.slice(0, 3),
+    generated_at: new Date().toISOString(),
+  };
+}
+
+module.exports = { getRecommendations };

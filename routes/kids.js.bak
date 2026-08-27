@@ -1,0 +1,86 @@
+const { requireConsent } = require('../middleware/requireConsent');
+// ╔══════════════════════════════════════════════════════════╗
+// ║  KidsStar — Kids Routes                                  ║
+// ╚══════════════════════════════════════════════════════════╝
+'use strict';
+const express = require('express');
+const { v4: uuid } = require('uuid');
+const db = require('../db');
+const { protect } = require('../middleware/auth');
+const { checkKidLimit } = require('../middleware/planCheck');
+
+const router = express.Router();
+router.use(protect);
+
+const LEVELS = [
+  { name: 'Beginner',  min: 0,    symbol: '◎', colors: ['#6B7280','#4B5563'] },
+  { name: 'Explorer',  min: 50,   symbol: '◈', colors: ['#0EA5E9','#0284C7'] },
+  { name: 'Achiever',  min: 150,  symbol: '★', colors: ['#059669','#047857'] },
+  { name: 'Champion',  min: 350,  symbol: '✦', colors: ['#F59E0B','#D97706'] },
+  { name: 'Hero',      min: 700,  symbol: '◉', colors: ['#FF6B35','#E55A2B'] },
+  { name: 'Legend',    min: 1200, symbol: '◆', colors: ['#7B2FBE','#6D28D9'] },
+];
+
+async function getLevel(pts) {
+  let level = LEVELS[0];
+  for (const l of LEVELS) { if (pts >= l.min) level = l; }
+  return level;
+}
+
+// GET /kids
+router.get('/', async (req, res) => {
+  const kids = await db.all('SELECT id, name, dob, gender, grade, school, emoji, hobbies, created_at FROM kids WHERE family_id=? AND is_active=1 ORDER BY created_at', req.user.family_id);
+  const result = await Promise.all(kids.map(async k => {
+    const pts = await db.get('SELECT total_points, today_earned, streak FROM kid_points WHERE kid_id=?', k.id);
+    return { ...k, points: pts || { total_points: 0, today_earned: 0, streak: 0 }, level: getLevel(pts?.total_points || 0) };
+  }));
+  res.json({ kids: result });
+});
+
+// POST /kids
+router.post('/', checkKidLimit, async (req, res) => {
+  const { name, dob, gender, grade, school, emoji = '⭐', hobbies = '', medical_notes = '' } = req.body;
+  if (!name) return res.status(400).json({ error: 'name required' });
+  const kidId = uuid();
+  const now = new Date().toISOString();
+  await db.run('INSERT INTO kids (id, family_id, name, dob, gender, grade, school, emoji, hobbies, medical_notes, is_active, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,1,?)', kidId, req.user.family_id, name, dob||null, gender||null, grade||null, school||null, emoji, hobbies, medical_notes, now);
+  await db.run('INSERT INTO kid_points (id, kid_id, total_points, today_earned, today_lost, streak, p1_today, p2_today) VALUES (?,?,0,0,0,0,0,0)', uuid(), kidId);
+  const kid = await db.get('SELECT id,name,dob,gender,grade,school,emoji,hobbies FROM kids WHERE id=?', kidId);
+  res.status(201).json({ message: 'Child added successfully', kid: { ...kid, level: getLevel(0) } });
+});
+
+// GET /kids/:id
+router.get('/:id', async (req, res) => {
+  const kid = await db.get('SELECT * FROM kids WHERE id=? AND family_id=? AND is_active=1', req.params.id, req.user.family_id);
+  if (!kid) return res.status(404).json({ error: 'Child not found' });
+  const { medical_notes, ...safe } = kid;
+  const pts = await db.get('SELECT * FROM kid_points WHERE kid_id=?', kid.id);
+  res.json({ kid: { ...safe, points: pts, level: getLevel(pts?.total_points || 0) } });
+});
+
+// PUT /kids/:id
+router.put('/:id', async (req, res) => {
+  const kid = await db.get('SELECT id FROM kids WHERE id=? AND family_id=?', req.params.id, req.user.family_id);
+  if (!kid) return res.status(404).json({ error: 'Child not found' });
+  const { name, dob, gender, grade, school, emoji, hobbies, medical_notes } = req.body;
+  await db.run('UPDATE kids SET name=COALESCE(?,name), dob=COALESCE(?,dob), gender=COALESCE(?,gender), grade=COALESCE(?,grade), school=COALESCE(?,school), emoji=COALESCE(?,emoji), hobbies=COALESCE(?,hobbies), medical_notes=COALESCE(?,medical_notes) WHERE id=?', name||null, dob||null, gender||null, grade||null, school||null, emoji||null, hobbies||null, medical_notes||null, req.params.id);
+  res.json({ message: 'Child updated successfully' });
+});
+
+// DELETE /kids/:id (soft)
+router.delete('/:id', async (req, res) => {
+  const kid = await db.get('SELECT id FROM kids WHERE id=? AND family_id=?', req.params.id, req.user.family_id);
+  if (!kid) return res.status(404).json({ error: 'Child not found' });
+  await db.run('UPDATE kids SET is_active=0 WHERE id=?', req.params.id);
+  res.json({ message: 'Child removed. All history preserved.' });
+});
+
+// GET /kids/:id/points
+router.get('/:id/points', async (req, res) => {
+  const kid = await db.get('SELECT id, name, emoji FROM kids WHERE id=? AND family_id=? AND is_active=1', req.params.id, req.user.family_id);
+  if (!kid) return res.status(404).json({ error: 'Child not found' });
+  const pts = await db.get('SELECT * FROM kid_points WHERE kid_id=?', kid.id);
+  res.json({ kid, points: pts, level: getLevel(pts?.total_points || 0) });
+});
+
+module.exports = router;
